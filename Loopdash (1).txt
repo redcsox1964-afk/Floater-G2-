@@ -1,0 +1,369 @@
+-- Loopdash with the "floater" pattern path (TSB)
+-- Trigger: your animation 10503381238, the G key, or the on-screen button.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+
+local env = (getgenv and getgenv()) or _G
+if env.LoopdashCleanup then pcall(env.LoopdashCleanup) end
+
+local CONFIG = {
+	-- From the original script
+	animLoop = "10503381238",
+	animBlock = "10471478869",
+	waitDetect = 0.3,   -- seconds between the animation and the jump
+	waitJump = 0.0,     -- seconds between the jump and the dash
+	jumpPower = 62,
+	targetRadius = 50,
+	cooldown = 1.0,
+	lockDuration = 1.5, -- keep facing the target this long, counted from the dash
+
+	-- Pattern
+	jumpEnabled = true,
+	cameraFollow = true, -- horizontal camera turn only
+	side = 1,            -- 1 = hook to the right, -1 = mirrored
+	speed = 1.0,         -- higher = faster along the path
+	distanceScale = 1.0, -- higher = wider loop
+	wallMargin = 2,
+	launchedDistance = 8, -- target moved this far = it was hit, end the loop
+	key = Enum.KeyCode.G,
+}
+
+-- t = seconds, f = studs past the target, r = studs to the right of it.
+-- Loop based on the video, but it now comes back behind the target and
+-- finishes in a straight line, so the last hit pushes forward, not sideways.
+local PATTERN = {
+	{ t = 0.06, f = 0,  r = 5 },
+	{ t = 0.11, f = 7,  r = 6 },
+	{ t = 0.16, f = 12, r = 3 },
+	{ t = 0.21, f = 9,  r = 8 },
+	{ t = 0.26, f = 1,  r = 7 },
+	{ t = 0.31, f = -4, r = 2 },
+	{ t = 0.35, f = -4, r = 0 },
+	{ t = 0.40, f = -2, r = 0 },
+}
+
+local alive = true
+local busy = false
+local blocked = false
+local run = 0 -- bumping this cancels the sequence in progress
+local conns = {}
+local cameraBind = "LoopdashCamera"
+
+local function disconnect(name)
+	if conns[name] then
+		conns[name]:Disconnect()
+		conns[name] = nil
+	end
+end
+
+local function getCharacter()
+	local char = LocalPlayer.Character
+	if not char then return nil end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if hum and root and hum.Health > 0 then return char, hum, root end
+	return nil
+end
+
+local function flat(v)
+	return Vector3.new(v.X, 0, v.Z)
+end
+
+local function eachEnemy(callback)
+	local live = Workspace:FindFirstChild("Live")
+	local models = {}
+	if live then
+		models = live:GetChildren()
+	else
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p.Character then table.insert(models, p.Character) end
+		end
+	end
+	for _, model in ipairs(models) do
+		if model ~= LocalPlayer.Character and model:IsA("Model") then
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			local root = model:FindFirstChild("HumanoidRootPart")
+			if hum and root and hum.Health > 0 then callback(model, hum, root) end
+		end
+	end
+end
+
+local function findNearestTarget()
+	local _, _, myRoot = getCharacter()
+	if not myRoot then return nil end
+	local best, bestDist = nil, CONFIG.targetRadius
+	eachEnemy(function(_, _, root)
+		local d = (myRoot.Position - root.Position).Magnitude
+		if d <= bestDist then best, bestDist = root, d end
+	end)
+	return best
+end
+
+local function enemyNearbyIsBlocking()
+	local _, _, myRoot = getCharacter()
+	if not myRoot then return false end
+	local found = false
+	eachEnemy(function(_, hum, root)
+		if found or (myRoot.Position - root.Position).Magnitude > CONFIG.targetRadius then return end
+		for _, track in ipairs(hum:GetPlayingAnimationTracks()) do
+			local anim = track.Animation
+			if anim and anim.AnimationId:find(CONFIG.animBlock, 1, true) then
+				found = true
+				return
+			end
+		end
+	end)
+	return found
+end
+
+-- Cubic Hermite through the keys; keys = { {t, f, r}, ... } sorted by t
+local function samplePath(keys, t)
+	local n = #keys
+	if t <= keys[1].t then return keys[1].f, keys[1].r end
+	if t >= keys[n].t then return keys[n].f, keys[n].r end
+	local i = 1
+	while keys[i + 1].t < t do i += 1 end
+	local a, b = keys[i], keys[i + 1]
+	local prev, nxt = keys[i - 1] or a, keys[i + 2] or b
+	local h = b.t - a.t
+	local u = (t - a.t) / h
+	local u2, u3 = u * u, u * u * u
+	local function axis(k)
+		local m0 = (b[k] - prev[k]) / (b.t - prev.t)
+		local m1 = (nxt[k] - a[k]) / (nxt.t - a.t)
+		return (2*u3 - 3*u2 + 1) * a[k] + (u3 - 2*u2 + u) * h * m0
+			+ (-2*u3 + 3*u2) * b[k] + (u3 - u2) * h * m1
+	end
+	return axis("f"), axis("r")
+end
+
+-- Stops the path at walls; characters are ignored
+local function clipToWalls(from, to)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+	local ignore = { LocalPlayer.Character }
+	local live = Workspace:FindFirstChild("Live")
+	if live then table.insert(ignore, live) end
+	params.FilterDescendantsInstances = ignore
+	local dir = to - from
+	if dir.Magnitude < 0.01 then return to end
+	local hit = Workspace:Raycast(from, dir, params)
+	if hit then
+		return hit.Position - dir.Unit * CONFIG.wallMargin
+	end
+	return to
+end
+
+-- Always face the launch direction (never turn in toward the target),
+-- so a hit taken at any point of the loop knocks it the same way
+local function faceAlong(root, forward)
+	root.CFrame = CFrame.lookAt(root.Position, root.Position + forward)
+end
+
+local function turnCamera(forward, dt)
+	local camera = Workspace.CurrentCamera
+	local _, _, root = getCharacter()
+	if not (camera and root) then return end
+	local want = forward
+	local have = flat(camera.CFrame.LookVector)
+	if have.Magnitude < 0.01 then return end
+	local delta = math.atan2(-want.X, -want.Z) - math.atan2(-have.X, -have.Z)
+	delta = (delta + math.pi) % (2 * math.pi) - math.pi
+	delta *= 1 - math.exp(-18 * dt)
+	local focus = camera.Focus.Position
+	camera.CFrame = CFrame.new(focus) * CFrame.Angles(0, delta, 0)
+		* CFrame.new(-focus) * camera.CFrame
+end
+
+local function stopMotion()
+	disconnect("path")
+	disconnect("lock")
+	pcall(function() RunService:UnbindFromRenderStep(cameraBind) end)
+	local _, hum = getCharacter()
+	if hum then hum.AutoRotate = true end
+end
+
+local function cancel()
+	run += 1
+	stopMotion()
+	busy = false
+end
+
+local function startPattern(target, forward, token)
+	local _, _, root = getCharacter()
+	if not root then return end
+
+	local offset = flat(root.Position - target.Position)
+	local right = forward:Cross(Vector3.yAxis)
+
+	-- first key is where you actually are, so there is no snap
+	local keys = { { t = 0, f = offset:Dot(forward), r = offset:Dot(right) } }
+	for _, k in ipairs(PATTERN) do
+		table.insert(keys, {
+			t = k.t,
+			f = k.f * CONFIG.distanceScale,
+			r = k.r * CONFIG.distanceScale * CONFIG.side,
+		})
+	end
+
+	local elapsed = 0
+	local duration = keys[#keys].t
+	local targetStart = target.Position
+
+	local function holdFacing()
+		disconnect("path")
+		local lockLeft = CONFIG.lockDuration - elapsed / CONFIG.speed
+		conns.lock = RunService.Heartbeat:Connect(function(step)
+			lockLeft -= step
+			local _, hum, current = getCharacter()
+			if token ~= run or current ~= root or lockLeft <= 0 then
+				stopMotion()
+				return
+			end
+			hum.AutoRotate = false
+			faceAlong(root, forward)
+		end)
+	end
+
+	conns.path = RunService.Heartbeat:Connect(function(dt)
+		local _, _, myRoot = getCharacter()
+		if token ~= run or myRoot ~= root or not target.Parent then
+			disconnect("path")
+			return
+		end
+		-- already knocked away: stop instead of chasing it around the loop
+		if flat(target.Position - targetStart).Magnitude > CONFIG.launchedDistance then
+			holdFacing()
+			return
+		end
+		elapsed = math.min(elapsed + dt * CONFIG.speed, duration)
+		local f, r = samplePath(keys, elapsed)
+		local base = target.Position
+		local goal = Vector3.new(base.X, root.Position.Y, base.Z) + forward * f + right * r
+		root.CFrame = root.CFrame.Rotation + clipToWalls(root.Position, goal)
+		faceAlong(root, forward)
+		-- keep the jump's vertical speed, drop the game's own horizontal push
+		root.AssemblyLinearVelocity = Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+		if elapsed >= duration then holdFacing() end
+	end)
+
+	if CONFIG.cameraFollow then
+		RunService:BindToRenderStep(cameraBind, Enum.RenderPriority.Camera.Value + 1, function(dt)
+			turnCamera(forward, dt)
+		end)
+	end
+end
+
+local function sequence(delayBefore)
+	if busy or blocked then return end
+	local target = findNearestTarget()
+	if not target then return end
+	local _, _, myRoot = getCharacter()
+	if not myRoot then return end
+	-- launch direction is fixed now, before anything moves
+	local aim = flat(target.Position - myRoot.Position)
+	aim = aim.Magnitude > 0.5 and aim.Unit or flat(myRoot.CFrame.LookVector).Unit
+	busy = true
+	stopMotion() -- the previous dash may still be holding its lock
+	run += 1
+	local token = run
+
+	task.wait(delayBefore)
+	if token ~= run then return end
+	local char, hum, root = getCharacter()
+	if not char or not target.Parent then busy = false return end
+
+	hum.AutoRotate = false
+	if CONFIG.jumpEnabled then
+		hum.Jump = true
+		hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		local v = root.AssemblyLinearVelocity
+		root.AssemblyLinearVelocity = Vector3.new(v.X, CONFIG.jumpPower, v.Z)
+	end
+
+	if CONFIG.waitJump > 0 then task.wait(CONFIG.waitJump) end
+	if token ~= run then return end
+
+	faceAlong(root, aim)
+	local remote = char:FindFirstChild("Communicate")
+	if remote then
+		remote:FireServer({ Dash = Enum.KeyCode.W, Key = Enum.KeyCode.Q, Goal = "KeyPress" })
+	end
+	startPattern(target, aim, token)
+
+	task.delay(CONFIG.cooldown, function()
+		if token == run then busy = false end
+	end)
+	task.delay(CONFIG.lockDuration + 0.1, function()
+		if token == run then stopMotion() end
+	end)
+end
+
+local function hookCharacter(char)
+	disconnect("anim")
+	local hum = char:WaitForChild("Humanoid", 8)
+	if not hum or not alive or LocalPlayer.Character ~= char then return end
+	conns.anim = hum.AnimationPlayed:Connect(function(track)
+		local anim = track.Animation
+		if anim and anim.AnimationId:find(CONFIG.animLoop, 1, true) then
+			task.spawn(sequence, CONFIG.waitDetect)
+		end
+	end)
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "LoopdashButton"
+gui.ResetOnSpawn = false
+local button = Instance.new("TextButton")
+button.Size = UDim2.fromOffset(64, 40)
+button.Position = UDim2.new(0, 12, 0.45, 0)
+button.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+button.TextColor3 = Color3.new(1, 1, 1)
+button.Font = Enum.Font.GothamBold
+button.TextSize = 14
+button.Text = "DASH"
+button.Parent = gui
+Instance.new("UICorner", button).CornerRadius = UDim.new(0, 8)
+gui.Parent = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
+
+button.Activated:Connect(function()
+	task.spawn(sequence, 0)
+end)
+
+conns.input = UserInputService.InputBegan:Connect(function(input, processed)
+	if not processed and input.KeyCode == CONFIG.key then
+		task.spawn(sequence, 0)
+	end
+end)
+
+local scanClock = 0
+conns.blocker = RunService.Heartbeat:Connect(function(dt)
+	scanClock += dt
+	if scanClock < 0.12 then return end
+	scanClock = 0
+	local now = enemyNearbyIsBlocking()
+	if now and not blocked and busy then cancel() end
+	blocked = now
+end)
+
+conns.character = LocalPlayer.CharacterAdded:Connect(function(char)
+	cancel()
+	blocked = false
+	hookCharacter(char)
+end)
+
+env.LoopdashCleanup = function()
+	alive = false
+	cancel()
+	for name in pairs(conns) do disconnect(name) end
+	gui:Destroy()
+end
+
+if LocalPlayer.Character then
+	task.spawn(hookCharacter, LocalPlayer.Character)
+end
